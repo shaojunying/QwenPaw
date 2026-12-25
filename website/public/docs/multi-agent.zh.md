@@ -833,6 +833,12 @@ spawn_subagent(
 
 - `list_agent_tasks()` 按最新在前列出调用方会话的任务，支持游标分页；
   参数为 `state`、`parent_task_id`、`limit`、`cursor`。
+- 每个独立任务使用一个不同的请求编号，例如
+  `submit_to_agent(to_agent="reviewer", text="检查改动", client_request_id="review-42")`。
+  如果提交请求超时，工具会在调用方会话内只读查询一次，不会重新派发。
+  若仍无法确认是否送达，稍后可用 `list_agent_tasks(client_request_id="review-42")`
+  查找任务。空结果可能表示记录尚未写入或已过期，不能据此断定子任务没有运行。
+  提交请求超时与子任务执行超时是两种不同的情况。
 - `wait_agent_tasks(task_ids, mode="all", timeout=30)` 等待给定任务全部
   （或任意一个）进入终态，最长 60 秒。
 - `cancel_agent_task(task_id, cascade="request_cancel")` 取消一个任务，

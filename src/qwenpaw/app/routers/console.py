@@ -2119,8 +2119,19 @@ async def list_console_chat_tasks(
     root_task_id: str | None = None,
     limit: int = 50,
     cursor: str | None = None,
+    client_request_id: str | None = None,
 ) -> dict:
     """List the caller's tasks, newest first, with cursor pagination."""
+    if client_request_id is not None:
+        client_request_id = _validate_task_id_field(
+            "client_request_id",
+            client_request_id,
+        )
+        if not client_request_id or not caller_session_id.strip():
+            raise HTTPException(
+                400,
+                "request lookup requires a caller and request ID",
+            )
     if state is not None and state not in task_store.ALL_STATES:
         raise HTTPException(
             status_code=400,
@@ -2140,6 +2151,7 @@ async def list_console_chat_tasks(
             state=state,
             parent_task_id=parent_task_id,
             root_task_id=root_task_id,
+            client_request_id=client_request_id,
             limit=limit,
             cursor=cursor,
         )

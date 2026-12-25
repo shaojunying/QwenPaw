@@ -1119,3 +1119,33 @@ async def test_nested_submission_rejects_foreign_parent_callers(
         )
 
     assert response.status_code == 403
+
+
+def test_list_tasks_by_client_request_id_before_pagination(client: TestClient):
+    _seed("original", client_request_id="same", created_at=1)
+    _seed("other", client_request_id="different", created_at=2)
+    _seed(
+        "foreign",
+        caller_session_id="another",
+        client_request_id="same",
+        created_at=3,
+    )
+    params = {
+        "caller_session_id": "console:default",
+        "client_request_id": "same",
+        "limit": 1,
+    }
+
+    def lookup(**kwargs):
+        return client.get(
+            "/api/console/chat/tasks",
+            params={**params, **kwargs},
+        )
+
+    page = lookup().json()
+    assert [t["task_id"] for t in page["tasks"]] == ["original"]
+    assert page["next_cursor"] is None
+    assert lookup(state="failed").json()["tasks"] == []
+    assert lookup(client_request_id="missing").json()["tasks"] == []
+    assert lookup(client_request_id=" ").status_code == 400
+    assert lookup(caller_session_id=" ").status_code == 400

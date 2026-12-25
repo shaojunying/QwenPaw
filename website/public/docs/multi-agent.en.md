@@ -840,6 +840,14 @@ Cancellation and timeout cascade along that tree.
 - `list_agent_tasks()` lists the calling session's tasks, newest first,
   with cursor pagination; it accepts `state`, `parent_task_id`, `limit`,
   and `cursor`.
+- Give each logical submission its own key, for example
+  `submit_to_agent(to_agent="reviewer", text="Review the diff", client_request_id="review-42")`.
+  If the submission times out, the tool makes one read-only lookup in the
+  caller's session. It never resends the task. If delivery is still unknown,
+  call `list_agent_tasks(client_request_id="review-42")` later. An empty
+  result can mean the record is still being written or has expired. It
+  does not prove that the child never ran. This is separate from the
+  child's execution timeout.
 - `wait_agent_tasks(task_ids, mode="all", timeout=30)` waits until all
   (or any) of the given tasks reach a terminal state, up to 60 seconds.
 - `cancel_agent_task(task_id, cascade="request_cancel")` cancels one

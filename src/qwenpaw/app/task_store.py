@@ -528,6 +528,7 @@ async def list_tasks(
     state: str | None = None,
     parent_task_id: str | None = None,
     root_task_id: str | None = None,
+    client_request_id: str | None = None,
     limit: int = 50,
     cursor: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
@@ -538,6 +539,14 @@ async def list_tasks(
             item
             for item in tasks
             if item.get("caller_session_id") == caller_session_id
+        ]
+    if client_request_id is not None:
+        if not caller_session_id or not client_request_id:
+            raise ValueError("request lookup requires a caller and request ID")
+        tasks = [
+            item
+            for item in tasks
+            if item.get("client_request_id") == client_request_id
         ]
     if state:
         tasks = [item for item in tasks if item.get("state") == state]

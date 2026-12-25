@@ -2917,3 +2917,123 @@ def _async_return(value):
         return value
 
     return _inner
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "matched",
+        "missing",
+        "old_server",
+        "unavailable",
+        "malformed",
+        "ambiguous",
+    ],
+)
+async def test_submit_recovers_lost_receipt_without_reposting(
+    monkeypatch,
+    outcome,
+):
+    _patch_caller(monkeypatch)
+    monkeypatch.setattr(agent_management, "agent_exists", lambda *_: True)
+    requests = []
+
+    def serve(request):
+        requests.append(request.method)
+        if request.method == "POST":
+            assert json.loads(request.content)["client_request_id"] == "r1"
+            raise httpx.ReadTimeout("lost response", request=request)
+        assert request.url.path == "/console/chat/tasks"
+        assert request.url.params["caller_session_id"] == "root-session"
+        assert request.url.params["client_request_id"] == "r1"
+        if outcome == "unavailable":
+            return httpx.Response(503)
+        tasks = [
+            {
+                "task_id": "child",
+                "client_request_id": "r1",
+                "state": "completed",
+            },
+        ]
+        if outcome == "malformed":
+            return httpx.Response(200, json={"tasks": None})
+        if outcome == "ambiguous":
+            tasks.append({**tasks[0], "task_id": "duplicate"})
+        if outcome == "old_server":
+            tasks = [
+                {
+                    "task_id": "unrelated",
+                    "client_request_id": "r2",
+                    "state": "running",
+                },
+            ]
+        return httpx.Response(
+            200,
+            json={"tasks": [] if outcome == "missing" else tasks},
+        )
+
+    monkeypatch.setattr(
+        agent_management,
+        "create_agent_api_client",
+        lambda _: httpx.Client(
+            base_url="http://test",
+            transport=httpx.MockTransport(serve),
+        ),
+    )
+    response = await agent_management.submit_to_agent(
+        "worker",
+        "go",
+        client_request_id="r1",
+    )
+    assert requests == ["POST", "GET"]
+    text = response.content[0].text
+    assert "unrelated" not in text
+    assert "[SESSION:" not in text
+    if outcome == "matched":
+        assert "[TASK_ID: child]" in text
+        assert "[STATE: completed]" in text
+    else:
+        assert "[TASK_ID:" not in text
+        assert "unknown" in text and "list_agent_tasks" in text
+
+
+async def test_list_agent_tasks_recovers_late_receipt(monkeypatch):
+    _patch_caller(monkeypatch)
+
+    def fake_list(_base, **kwargs):
+        assert kwargs["caller_session_id"] == "root-session"
+        assert kwargs["client_request_id"] == "receipt"
+        return {
+            "tasks": [
+                {
+                    "task_id": "late",
+                    "client_request_id": "receipt",
+                    "state": "running",
+                },
+            ],
+        }
+
+    monkeypatch.setattr(agent_management, "list_agent_chat_tasks", fake_list)
+    result = await agent_management.list_agent_tasks(
+        client_request_id="receipt",
+    )
+    assert "[TASK_ID: late]" in result.content[0].text
+    empty = await agent_management.list_agent_tasks(client_request_id=" ")
+    assert "ERROR" in empty.content[0].text
+
+
+async def test_unkeyed_submission_timeout_does_not_lookup(monkeypatch):
+    _patch_caller(monkeypatch)
+    monkeypatch.setattr(agent_management, "agent_exists", lambda *_: True)
+
+    def timeout(*_args):
+        raise httpx.ReadTimeout("no receipt")
+
+    monkeypatch.setattr(agent_management, "submit_agent_chat_task", timeout)
+    monkeypatch.setattr(
+        agent_management,
+        "list_agent_chat_tasks",
+        lambda *_args, **_kw: pytest.fail("unkeyed lookup"),
+    )
+    with pytest.raises(httpx.ReadTimeout):
+        await agent_management.submit_to_agent("worker", "go")

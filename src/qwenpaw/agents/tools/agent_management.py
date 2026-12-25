@@ -596,6 +596,7 @@ def list_agent_chat_tasks(
     state: Optional[str] = None,
     parent_task_id: Optional[str] = None,
     root_task_id: Optional[str] = None,
+    client_request_id: Optional[str] = None,
     limit: int = 50,
     cursor: Optional[str] = None,
     to_agent: Optional[str] = None,
@@ -610,6 +611,7 @@ def list_agent_chat_tasks(
         ("state", state),
         ("parent_task_id", parent_task_id),
         ("root_task_id", root_task_id),
+        ("client_request_id", client_request_id),
         ("cursor", cursor),
     ):
         if value:
@@ -622,7 +624,24 @@ def list_agent_chat_tasks(
             timeout=timeout,
         )
         response.raise_for_status()
-        return response.json()
+        result = response.json()
+        if client_request_id is not None:
+            # An older server can silently ignore the new query parameter.
+            # Never treat an unrelated task on its first page as a receipt.
+            tasks = result.get("tasks") if isinstance(result, dict) else None
+            if not isinstance(tasks, list):
+                raise ValueError("Invalid task list response")
+            matches = [
+                task
+                for task in tasks
+                if isinstance(task, dict)
+                and task.get("client_request_id") == client_request_id
+                and task.get("task_id")
+            ]
+            if len(matches) > 1:
+                raise ValueError("Ambiguous task receipt")
+            return {"tasks": matches, "next_cursor": None}
+        return result
 
 
 def wait_agent_chat_tasks(
@@ -1065,6 +1084,8 @@ async def submit_to_agent(
         client_request_id (`str`, optional):
             Idempotency key. Repeating the same value from the same caller
             session returns the original task instead of submitting again.
+            Use a unique key per logical submission. On timeout the tool
+            checks once for that key without resubmitting the task.
 
     Returns:
         `ToolChunk`:
@@ -1131,14 +1152,42 @@ async def submit_to_agent(
     if normalized_request_id:
         request_payload["client_request_id"] = normalized_request_id
 
-    result = await asyncio.to_thread(
-        submit_agent_chat_task,
-        None,
-        request_payload,
-        normalized_to_agent,
-        int(DEFAULT_AGENT_API_TIMEOUT),
-        parsed_timeout,
-    )
+    try:
+        result = await asyncio.to_thread(
+            submit_agent_chat_task,
+            None,
+            request_payload,
+            normalized_to_agent,
+            int(DEFAULT_AGENT_API_TIMEOUT),
+            parsed_timeout,
+        )
+    except httpx.TimeoutException:
+        if not normalized_request_id or not final_root_session:
+            raise
+        # The server may already be running the child. Only read back
+        # the receipt, never issue a second POST or infer non-delivery.
+        try:
+            page = await asyncio.to_thread(
+                list_agent_chat_tasks,
+                None,
+                caller_session_id=final_root_session,
+                client_request_id=normalized_request_id,
+                to_agent=normalized_to_agent,
+                timeout=5,
+            )
+        except (httpx.HTTPError, ValueError):
+            page = {"tasks": []}
+        if page["tasks"]:
+            return _tool_text_response(
+                "Submission timed out. Recovered the existing task.\n"
+                + format_task_list_text(page),
+            )
+        return _tool_text_response(
+            "Submission timed out. Delivery is unknown. "
+            "Do not submit again. Check later with "
+            "list_agent_tasks(client_request_id="
+            f"{json.dumps(normalized_request_id)}).",
+        )
     return _tool_text_response(
         format_background_submission_text(result, final_session_id),
     )
@@ -1250,6 +1299,7 @@ async def list_agent_tasks(
     parent_task_id: Optional[str] = None,
     limit: int = 20,
     cursor: Optional[str] = None,
+    client_request_id: Optional[str] = None,
 ) -> ToolChunk:
     """List the background tasks owned by the current conversation.
 
@@ -1267,6 +1317,9 @@ async def list_agent_tasks(
             Page size between 1 and 200. Defaults to 20.
         cursor (`str`, optional):
             ``next_cursor`` returned by the previous page.
+        client_request_id (``str``, optional):
+            Find a submission by its exact request key in this conversation.
+            An empty result does not prove the task was never submitted.
 
     Returns:
         `ToolChunk`:
@@ -1295,6 +1348,11 @@ async def list_agent_tasks(
     if not 1 <= parsed_limit <= 200:
         return _tool_text_response("ERROR: 'limit' must be between 1 and 200")
 
+    request_key = normalize_id(client_request_id)
+    if client_request_id is not None and not request_key:
+        return _tool_text_response(
+            "ERROR: 'client_request_id' cannot be blank",
+        )
     normalized_state = normalize_id(state) or None
     try:
         result = await asyncio.to_thread(
@@ -1302,6 +1360,7 @@ async def list_agent_tasks(
             None,
             caller_session_id=caller_session_id,
             state=normalized_state,
+            client_request_id=request_key,
             parent_task_id=normalize_id(parent_task_id) or None,
             limit=parsed_limit,
             cursor=normalize_id(cursor) or None,
@@ -1312,6 +1371,8 @@ async def list_agent_tasks(
         )
     except httpx.HTTPError as exc:
         return _tool_text_response(f"ERROR: list failed: {exc}")
+    except ValueError:
+        return _tool_text_response("ERROR: invalid task list response")
 
     return _tool_text_response(format_task_list_text(result))
 
